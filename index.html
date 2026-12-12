@@ -26,6 +26,9 @@
     .file-row { display:flex; justify-content:space-between; align-items:center; padding:0.75rem 0; border-bottom:1px solid var(--border); gap:0.75rem; }
     .file-row:last-child { border-bottom:none; }
     .meta { font-size:0.82rem; color:var(--muted); }
+    .route-pill { display:inline-block; padding:0.18rem 0.5rem; border-radius:999px; font-size:0.74rem; font-weight:600; background:#0b1120; border:1px solid var(--border); color:var(--muted); }
+    .route-pill.lan { color:var(--green); border-color:rgba(34,197,94,0.4); }
+    .route-pill.relay { color:var(--amber); border-color:rgba(245,158,11,0.4); }
     .progress-bar { width:100%; height:6px; background:#0b1120; border-radius:99px; overflow:hidden; margin-top:0.4rem; }
     .progress-fill { height:100%; background:var(--green); width:0%; transition:width 0.1s linear; }
     #qr-canvas { background:#fff; padding:10px; border-radius:10px; margin-top:0.6rem; max-width:100%; height:auto; }
@@ -47,7 +50,10 @@
 <div class="app">
   <div class="card">
     <div class="row" style="justify-content:space-between; margin-bottom:0.75rem">
-      <strong>⚡ QuickLAN Drop</strong>
+      <div class="row">
+        <strong>⚡ QuickLAN Drop</strong>
+        <span class="route-pill hidden" id="route-badge">Checking route...</span>
+      </div>
       <span class="meta" id="conn-status">Connected peers: 0</span>
     </div>
 
@@ -96,7 +102,7 @@
 
   <div class="card dropzone" id="dropzone" onclick="document.getElementById('file-picker').click()">
     <strong>Drag & drop files here or tap to browse</strong>
-    <div class="meta" style="margin-top:0.3rem">Streams directly over local Wi-Fi/hotspot without uploading to any server</div>
+    <div class="meta" style="margin-top:0.3rem">Streams directly over local Wi-Fi/hotspot (256 KB pipelined chunks)</div>
     <input type="file" id="file-picker" multiple hidden />
   </div>
 
@@ -275,7 +281,8 @@
   function compactSDP(desc) {
     const seen = new Set();
     const kept = desc.sdp
-      .split('\r\n')
+      .split('
+')
       .map(l => l.trim())
       .filter(l => {
         if (!l) return false;
@@ -305,19 +312,25 @@
 
     return JSON.stringify({
       t: desc.type === 'offer' ? 'o' : 'a',
-      s: kept.join('\n')
+      s: kept.join('
+')
     });
   }
 
   function expandSDP(raw) {
     const obj = JSON.parse(raw);
-    const body = obj.s.split('\n').join('\r\n') + '\r\n';
+    const body = obj.s.split('
+').join('
+') + '
+';
     return { type: obj.t === 'o' ? 'offer' : 'answer', sdp: body };
   }
 
-  // ---------- TRANSFER & CONNECTION ENGINE ----------
-  const CHUNK_SIZE = 65536;
-  const HIGH_WATER_MARK = 1048576;
+  // ---------- HIGH-SPEED TRANSFER & CONNECTION ENGINE ----------
+  const CHUNK_SIZE = 262144;         // 256 KB chunks for high throughput
+  const HIGH_WATER_MARK = 4194304;   // 4 MB SCTP send buffer ceiling
+  const LOW_WATER_MARK = 1048576;    // 1 MB resume threshold
+  const UI_THROTTLE_MS = 100;        // Update progress bar at ~10 FPS to avoid DOM bottlenecks
   const HEARTBEAT_INTERVAL_MS = 1200;
   const HEARTBEAT_TIMEOUT_MS = 3500;
 
@@ -326,20 +339,39 @@
   const remoteFiles = new Map();  // fileId -> { id, name, size, type, ownerId, ownerLabel }
   const incomingBuffers = new Map();
   let activeTransfers = 0;
+  let lastUIUpdate = 0;
+  let wakeLock = null;
+
+  async function acquireWakeLock() {
+    if ('wakeLock' in navigator && !wakeLock) {
+      try {
+        wakeLock = await navigator.wakeLock.request('screen');
+        wakeLock.addEventListener('release', () => { wakeLock = null; });
+      } catch (_) {}
+    }
+  }
+
+  function releaseWakeLock() {
+    if (wakeLock && activeTransfers === 0) {
+      try { wakeLock.release(); } catch (_) {}
+      wakeLock = null;
+    }
+  }
 
   function beginTransfer(peerId) {
     activeTransfers++;
+    acquireWakeLock();
     const p = peers.get(peerId);
     if (p) p.activeXfers++;
   }
 
   function endTransfer(peerId) {
     activeTransfers = Math.max(0, activeTransfers - 1);
+    releaseWakeLock();
     const p = peers.get(peerId);
     if (p) p.activeXfers = Math.max(0, p.activeXfers - 1);
   }
 
-  // Warn user before reloading/closing tab when a transfer is active, AND notify peer immediately
   window.addEventListener('beforeunload', (e) => {
     notifyAllPeersLeaving();
     if (activeTransfers > 0) {
@@ -556,6 +588,47 @@
     document.getElementById('stop-scan-btn').classList.add('hidden');
   }
 
+  // ---------- ROUTE DIAGNOSTICS (LAN DIRECT VS RELAY) ----------
+  async function inspectConnectionRoute(pc) {
+    const badge = document.getElementById('route-badge');
+    if (!pc || typeof pc.getStats !== 'function') {
+      badge.classList.add('hidden');
+      return;
+    }
+    try {
+      const stats = await pc.getStats();
+      let selectedPair = null;
+      const candidates = new Map();
+
+      stats.forEach(report => {
+        if (report.type === 'local-candidate' || report.type === 'remote-candidate') {
+          candidates.set(report.id, report);
+        }
+        if (report.type === 'candidate-pair' && (report.selected || report.nominated) && report.state === 'succeeded') {
+          selectedPair = report;
+        }
+      });
+
+      if (!selectedPair) return;
+      const local = candidates.get(selectedPair.localCandidateId);
+      const remote = candidates.get(selectedPair.remoteCandidateId);
+      const localType = local?.candidateType || 'unknown';
+      const remoteType = remote?.candidateType || 'unknown';
+      const localIP = local?.address || local?.ip || '';
+      const remoteIP = remote?.address || remote?.ip || '';
+
+      badge.classList.remove('hidden', 'lan', 'relay');
+      if (localType === 'relay' || remoteType === 'relay') {
+        badge.classList.add('relay');
+        badge.textContent = `Relay Route (${localType}↔${remoteType}) • Slower`;
+        showToast('Warning: Connection is relayed over internet instead of direct local Wi-Fi. Check hotspot AP isolation or use Offline QR Pairing.', 'warn', 6000);
+      } else {
+        badge.classList.add('lan');
+        badge.textContent = `Direct LAN (${localIP || localType} ↔ ${remoteIP || remoteType})`;
+      }
+    } catch (_) {}
+  }
+
   // ---------- CHUNKED P2P STREAMING & INSTANT DISCONNECT DETECTION ----------
   function cleanupPeer(peerId, reason = 'disconnected') {
     const p = peers.get(peerId);
@@ -565,7 +638,6 @@
     clearInterval(p.hbTimer);
     clearInterval(p.watchdogTimer);
 
-    // Clean up any partial incoming transfers from this peer
     for (const [xferId, st] of incomingBuffers.entries()) {
       if (st.ownerId === peerId) {
         incomingBuffers.delete(xferId);
@@ -575,6 +647,7 @@
     }
     if (p.activeXfers > 0) {
       activeTransfers = Math.max(0, activeTransfers - p.activeXfers);
+      releaseWakeLock();
       hideProgress();
     }
 
@@ -587,13 +660,14 @@
 
     updatePeerUI();
     renderFiles();
+    if (peers.size === 0) document.getElementById('route-badge').classList.add('hidden');
     showToast(`Peer (${p.label}) ${reason}. Their shared files were removed.`, 'warn', 5000);
   }
 
   function registerChannel(peerId, dc, pc = null, label = 'Peer') {
     if (peers.has(peerId)) cleanupPeer(peerId, 'reconnected');
 
-    dc.bufferedAmountLowThreshold = 262144;
+    dc.bufferedAmountLowThreshold = LOW_WATER_MARK;
     const state = {
       dc,
       pc,
@@ -608,7 +682,8 @@
     showToast(`Connected to ${label}.`, 'ok', 2800);
     sendJSON(dc, { type: 'catalog', files: getLocalCatalog() });
 
-    // Fast heartbeat + watchdog so abrupt tab kills / Wi-Fi drops are detected within ~3.5s
+    setTimeout(() => inspectConnectionRoute(pc), 600);
+
     state.hbTimer = setInterval(() => {
       if (dc.readyState === 'open') {
         try { dc.send(JSON.stringify({ type: 'ping' })); } catch (_) {}
@@ -666,7 +741,7 @@
             chunks: [], received: 0, total: msg.size,
             name: msg.name, mime: msg.mime, mode: msg.mode, startTime: performance.now()
           });
-          showProgress(msg.name, 0, 0);
+          showProgress(msg.name, 0, 0, true);
         } else if (msg.type === 'file-end') {
           const st = incomingBuffers.get(msg.xferId);
           if (!st) return;
@@ -689,7 +764,7 @@
         st.chunks.push(chunk);
         st.received += chunk.byteLength;
         const mbps = (st.received / 1048576) / ((performance.now() - st.startTime) / 1000 || 0.001);
-        showProgress(st.name, Math.min(100, Math.round((st.received / st.total) * 100)), mbps);
+        showProgress(st.name, Math.min(100, Math.round((st.received / st.total) * 100)), mbps, st.received >= st.total);
       }
     };
   }
@@ -708,19 +783,28 @@
       sendJSON(dc, { type: 'file-start', xferId, name: file.name, size: file.size, mime: file.type, mode });
 
       let offset = 0;
+      let nextSlicePromise = file.slice(0, CHUNK_SIZE).arrayBuffer();
+
       while (offset < file.size) {
         if (dc.readyState !== 'open') throw new Error('Channel closed mid-transfer');
         if (dc.bufferedAmount > HIGH_WATER_MARK) {
           await new Promise(res => dc.addEventListener('bufferedamountlow', res, { once: true }));
         }
-        const slice = await file.slice(offset, offset + CHUNK_SIZE).arrayBuffer();
+
+        const slice = await nextSlicePromise;
+        const nextOffset = offset + slice.byteLength;
+        if (nextOffset < file.size) {
+          nextSlicePromise = file.slice(nextOffset, nextOffset + CHUNK_SIZE).arrayBuffer();
+        }
+
         const pkt = new Uint8Array(36 + slice.byteLength);
         pkt.set(idBytes, 0);
         pkt.set(new Uint8Array(slice), 36);
         dc.send(pkt.buffer);
-        offset += slice.byteLength;
+
+        offset = nextOffset;
         const mbps = (offset / 1048576) / ((performance.now() - startTime) / 1000 || 0.001);
-        showProgress(`Sending ${file.name}`, Math.round((offset / file.size) * 100), mbps);
+        showProgress(`Sending ${file.name}`, Math.round((offset / file.size) * 100), mbps, offset >= file.size);
       }
       sendJSON(dc, { type: 'file-end', xferId });
     } catch (_) {
@@ -776,7 +860,10 @@
     else body.innerHTML = `<p class="meta">Preview unavailable for ${mime || 'this file'}. Tap Download to save.</p>`;
     document.getElementById('preview-modal').showModal();
   }
-  function showProgress(name, pct, mbps) {
+  function showProgress(name, pct, mbps, force = false) {
+    const now = performance.now();
+    if (!force && now - lastUIUpdate < UI_THROTTLE_MS) return;
+    lastUIUpdate = now;
     document.getElementById('transfer-card').classList.remove('hidden');
     document.getElementById('xfer-name').textContent = name;
     document.getElementById('xfer-stats').textContent = `${mbps.toFixed(1)} MB/s • ${pct}%`;
