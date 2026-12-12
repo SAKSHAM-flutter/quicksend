@@ -1,4 +1,4 @@
-const CACHE = 'quicklan-v1';
+const CACHE = 'quicklan-v2';
 const ASSETS = ['./', './index.html'];
 
 self.addEventListener('install', e => {
