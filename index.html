@@ -30,7 +30,7 @@
     .route-pill.lan { color:var(--green); border-color:rgba(34,197,94,0.4); }
     .route-pill.relay { color:var(--amber); border-color:rgba(245,158,11,0.4); }
     .progress-bar { width:100%; height:6px; background:#0b1120; border-radius:99px; overflow:hidden; margin-top:0.4rem; }
-    .progress-fill { height:100%; background:var(--green); width:0%; transition:width 0.1s linear; }
+    .progress-fill { height:100%; background:var(--green); width:100%; transform:scaleX(0); transform-origin:left; transition:transform 0.1s linear; }
     #qr-canvas { background:#fff; padding:10px; border-radius:10px; margin-top:0.6rem; max-width:100%; height:auto; }
     #scanner-wrap { margin-top:0.6rem; }
     #native-video { width:100%; max-width:340px; border-radius:10px; background:#000; display:none; }
@@ -281,8 +281,7 @@
   function compactSDP(desc) {
     const seen = new Set();
     const kept = desc.sdp
-      .split('
-')
+      .split('\n')
       .map(l => l.trim())
       .filter(l => {
         if (!l) return false;
@@ -296,7 +295,8 @@
           l.startsWith('a=ice-pwd:') ||
           l.startsWith('a=fingerprint:') ||
           l.startsWith('a=setup:') ||
-          l.startsWith('a=sctp-port:')
+          l.startsWith('a=sctp-port:') ||
+          l.startsWith('a=max-message-size:')
         ) return true;
 
         if (l.startsWith('a=candidate:')) {
@@ -312,17 +312,13 @@
 
     return JSON.stringify({
       t: desc.type === 'offer' ? 'o' : 'a',
-      s: kept.join('
-')
+      s: kept.join('\n')
     });
   }
 
   function expandSDP(raw) {
     const obj = JSON.parse(raw);
-    const body = obj.s.split('
-').join('
-') + '
-';
+    const body = obj.s.split('\n').join('\n') + '\n';
     return { type: obj.t === 'o' ? 'offer' : 'answer', sdp: body };
   }
 
@@ -332,10 +328,11 @@
   const LOW_WATER_MARK = 1048576;    // 1 MB resume threshold
   const UI_THROTTLE_MS = 100;        // Update progress bar at ~10 FPS to avoid DOM bottlenecks
   const HEARTBEAT_INTERVAL_MS = 1200;
-  const HEARTBEAT_TIMEOUT_MS = 3500;
+  const HEARTBEAT_TIMEOUT_MS = 15000;
 
   const peers = new Map();        // peerId -> { dc, pc, label, lastSeen, hbTimer, watchdogTimer, activeXfers }
   const localFiles = new Map();   // fileId -> File
+  const localUrls = new Map();    // fileId -> object URL, created once
   const remoteFiles = new Map();  // fileId -> { id, name, size, type, ownerId, ownerLabel }
   const incomingBuffers = new Map();
   let activeTransfers = 0;
@@ -698,12 +695,12 @@
 
     if (pc) {
       pc.onconnectionstatechange = () => {
-        if (['disconnected', 'failed', 'closed'].includes(pc.connectionState)) {
+        if (['failed', 'closed'].includes(pc.connectionState)) {
           cleanupPeer(peerId, 'disconnected');
         }
       };
       pc.oniceconnectionstatechange = () => {
-        if (['disconnected', 'failed', 'closed'].includes(pc.iceConnectionState)) {
+        if (['failed', 'closed'].includes(pc.iceConnectionState)) {
           cleanupPeer(peerId, 'disconnected');
         }
       };
@@ -758,7 +755,7 @@
       } else {
         const buf = ev.data;
         const xferId = new TextDecoder().decode(new Uint8Array(buf, 0, 36));
-        const chunk = buf.slice(36);
+        const chunk = new Uint8Array(buf, 36); // view, no copy
         const st = incomingBuffers.get(xferId);
         if (!st) return;
         st.chunks.push(chunk);
@@ -782,33 +779,42 @@
     try {
       sendJSON(dc, { type: 'file-start', xferId, name: file.name, size: file.size, mime: file.type, mode });
 
+      const BLOCK = 4194304; // read 4 MB from disk at a time
+      const maxMsg = peers.get(peerId)?.pc?.sctp?.maxMessageSize || 65536;
+      const size = Math.min(maxMsg, CHUNK_SIZE) - 36; // leave room for the ID
       let offset = 0;
-      let nextSlicePromise = file.slice(0, CHUNK_SIZE).arrayBuffer();
 
-      while (offset < file.size) {
-        if (dc.readyState !== 'open') throw new Error('Channel closed mid-transfer');
-        if (dc.bufferedAmount > HIGH_WATER_MARK) {
-          await new Promise(res => dc.addEventListener('bufferedamountlow', res, { once: true }));
+      for (let pos = 0; pos < file.size; pos += BLOCK) {
+        const block = new Uint8Array(await file.slice(pos, pos + BLOCK).arrayBuffer());
+        for (let i = 0; i < block.length; i += size) {
+          if (dc.bufferedAmount > HIGH_WATER_MARK) {
+            await new Promise(res => {
+              const done = () => {
+                dc.removeEventListener('bufferedamountlow', done);
+                dc.removeEventListener('close', done);
+                res();
+              };
+              dc.addEventListener('bufferedamountlow', done);
+              dc.addEventListener('close', done);
+            });
+          }
+          if (dc.readyState !== 'open') throw new Error('Channel closed mid-transfer');
+
+          const part = block.subarray(i, i + size);
+          const pkt = new Uint8Array(36 + part.length);
+          pkt.set(idBytes, 0);
+          pkt.set(part, 36);
+          dc.send(pkt);
+
+          offset += part.length;
+          const mbps = (offset / 1048576) / ((performance.now() - startTime) / 1000 || 0.001);
+          showProgress(`Sending ${file.name}`, Math.round((offset / file.size) * 100), mbps, offset >= file.size);
         }
-
-        const slice = await nextSlicePromise;
-        const nextOffset = offset + slice.byteLength;
-        if (nextOffset < file.size) {
-          nextSlicePromise = file.slice(nextOffset, nextOffset + CHUNK_SIZE).arrayBuffer();
-        }
-
-        const pkt = new Uint8Array(36 + slice.byteLength);
-        pkt.set(idBytes, 0);
-        pkt.set(new Uint8Array(slice), 36);
-        dc.send(pkt.buffer);
-
-        offset = nextOffset;
-        const mbps = (offset / 1048576) / ((performance.now() - startTime) / 1000 || 0.001);
-        showProgress(`Sending ${file.name}`, Math.round((offset / file.size) * 100), mbps, offset >= file.size);
       }
       sendJSON(dc, { type: 'file-end', xferId });
-    } catch (_) {
-      // Peer disconnected mid-stream
+    } catch (err) {
+      console.error('Transfer failed', err);
+      showToast(`Sending ${file.name} failed.`, 'warn');
     } finally {
       endTransfer(peerId);
       setTimeout(hideProgress, 600);
@@ -819,7 +825,11 @@
     return Array.from(localFiles.entries()).map(([id, f]) => ({ id, name: f.name, size: f.size, type: f.type }));
   }
   function addFiles(files) {
-    for (const f of files) localFiles.set(crypto.randomUUID(), f);
+    for (const f of files) {
+      const id = crypto.randomUUID();
+      localFiles.set(id, f);
+      localUrls.set(id, URL.createObjectURL(f));
+    }
     const catalog = getLocalCatalog();
     peers.forEach(p => sendJSON(p.dc, { type: 'catalog', files: catalog }));
     renderFiles();
@@ -829,35 +839,63 @@
     const p = meta && peers.get(meta.ownerId);
     if (p && p.dc) sendJSON(p.dc, { type: 'req', fileId, mode });
   }
+  function makeEl(tag, className, text) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined) el.textContent = text;
+    return el;
+  }
+  function makeButton(label, className, onClick) {
+    const b = makeEl('button', className, label);
+    b.addEventListener('click', onClick);
+    return b;
+  }
+  function makeRow(name, detail, buttons) {
+    const row = makeEl('div', 'file-row');
+    const info = makeEl('div');
+    info.append(makeEl('strong', '', name), makeEl('div', 'meta', detail));
+    const actions = makeEl('div', 'row');
+    actions.append(...buttons);
+    row.append(info, actions);
+    return row;
+  }
   function renderFiles() {
-    const el = document.getElementById('file-list');
     const rows = [];
-    localFiles.forEach((f) => {
-      const url = URL.createObjectURL(f);
-      rows.push(`<div class="file-row">
-        <div><strong>${f.name}</strong><div class="meta">Your device • ${(f.size/1048576).toFixed(2)} MB</div></div>
-        <button class="sec" onclick="openPreview('${f.name.replace(/'/g,"")}', '${f.type}', '${url}')">Preview</button>
-      </div>`);
+    const mb = n => (n / 1048576).toFixed(2) + ' MB';
+    localFiles.forEach((f, id) => {
+      rows.push(makeRow(f.name, `Your device • ${mb(f.size)}`, [
+        makeButton('Preview', 'sec', () => openPreview(f.name, f.type, localUrls.get(id)))
+      ]));
     });
     remoteFiles.forEach(f => {
-      rows.push(`<div class="file-row">
-        <div><strong>${f.name}</strong><div class="meta">${f.ownerLabel || 'Peer'} • ${(f.size/1048576).toFixed(2)} MB</div></div>
-        <div class="row">
-          <button class="sec" onclick="requestFile('${f.id}', 'preview')">Preview</button>
-          <button onclick="requestFile('${f.id}', 'download')">Download</button>
-        </div>
-      </div>`);
+      rows.push(makeRow(f.name, `${f.ownerLabel || 'Peer'} • ${mb(f.size)}`, [
+        makeButton('Preview', 'sec', () => requestFile(f.id, 'preview')),
+        makeButton('Download', '', () => requestFile(f.id, 'download'))
+      ]));
     });
-    el.innerHTML = rows.length ? rows.join('') : 'No files shared yet.';
+    const list = document.getElementById('file-list');
+    if (rows.length) list.replaceChildren(...rows);
+    else list.textContent = 'No files shared yet.';
   }
-  function openPreview(name, mime, url) {
+  function openPreview(name, mime = '', url) {
     document.getElementById('preview-title').textContent = name;
-    const body = document.getElementById('preview-body');
-    if (mime.startsWith('image/')) body.innerHTML = `<img src="${url}" />`;
-    else if (mime.startsWith('video/')) body.innerHTML = `<video src="${url}" controls autoplay></video>`;
-    else if (mime.startsWith('audio/')) body.innerHTML = `<audio src="${url}" controls autoplay></audio>`;
-    else if (mime === 'application/pdf' || mime.startsWith('text/')) body.innerHTML = `<iframe src="${url}" width="720" height="520"></iframe>`;
-    else body.innerHTML = `<p class="meta">Preview unavailable for ${mime || 'this file'}. Tap Download to save.</p>`;
+    const tag = mime.startsWith('image/') ? 'img'
+      : mime.startsWith('video/') ? 'video'
+      : mime.startsWith('audio/') ? 'audio'
+      : (mime === 'application/pdf' || mime.startsWith('text/')) ? 'iframe' : null;
+    let el;
+    if (!tag) {
+      el = makeEl('p', 'meta', `Preview unavailable for ${mime || 'this file'}. Tap Download to save.`);
+    } else {
+      el = document.createElement(tag);
+      if (tag === 'video' || tag === 'audio') { el.controls = true; el.autoplay = true; }
+      if (tag === 'iframe') {
+        if (mime !== 'application/pdf') el.setAttribute('sandbox', ''); // block scripts in HTML files
+        el.width = 720; el.height = 520;
+      }
+      el.src = url;
+    }
+    document.getElementById('preview-body').replaceChildren(el);
     document.getElementById('preview-modal').showModal();
   }
   function showProgress(name, pct, mbps, force = false) {
@@ -867,7 +905,7 @@
     document.getElementById('transfer-card').classList.remove('hidden');
     document.getElementById('xfer-name').textContent = name;
     document.getElementById('xfer-stats').textContent = `${mbps.toFixed(1)} MB/s • ${pct}%`;
-    document.getElementById('xfer-bar').style.width = `${pct}%`;
+    document.getElementById('xfer-bar').style.transform = `scaleX(${pct / 100})`;
   }
   function hideProgress() { document.getElementById('transfer-card').classList.add('hidden'); }
   function updatePeerUI() { document.getElementById('conn-status').textContent = `Connected peers: ${peers.size}`; }
