@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QuickLAN — Offline-Ready P2P Drop</title>
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <style>
+    :root { --bg:#0b1120; --card:#131c31; --border:#26334d; --accent:#38bdf8; --green:#22c55e; --text:#f1f5f9; --muted:#94a3b8; }
+    * { box-sizing:border-box; font-family:system-ui,-apple-system,sans-serif; }
+    body { margin:0; background:var(--bg); color:var(--text); display:flex; justify-content:center; padding:1rem; }
+    .app { width:100%; max-width:720px; display:flex; flex-direction:column; gap:1rem; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:1.15rem; }
+    .row { display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center; }
+    .tabs { display:flex; gap:0.5rem; margin-bottom:0.85rem; }
+    .tab { flex:1; background:#0b1120; color:var(--muted); border:1px solid var(--border); padding:0.55rem; border-radius:8px; cursor:pointer; font-weight:600; }
+    .tab.active { background:var(--accent); color:#0b1120; border-color:var(--accent); }
+    input, button { padding:0.6rem 0.9rem; border-radius:8px; border:1px solid var(--border); background:#0b1120; color:var(--text); font-size:0.95rem; }
+    button { background:var(--accent); color:#0b1120; font-weight:600; border:none; cursor:pointer; }
+    button.sec { background:#1e293b; color:var(--text); border:1px solid var(--border); }
+    .code-badge { font-size:1.35rem; letter-spacing:3px; font-weight:800; color:var(--accent); background:#0b1120; padding:0.35rem 0.75rem; border-radius:8px; border:1px solid var(--border); }
+    .dropzone { border:2px dashed #334155; border-radius:14px; padding:1.75rem; text-align:center; cursor:pointer; }
+    .dropzone.drag { border-color:var(--accent); background:rgba(56,189,248,0.08); }
+    .file-row { display:flex; justify-content:space-between; align-items:center; padding:0.75rem 0; border-bottom:1px solid var(--border); gap:0.75rem; }
+    .file-row:last-child { border-bottom:none; }
+    .meta { font-size:0.82rem; color:var(--muted); }
+    .progress-bar { width:100%; height:6px; background:#0b1120; border-radius:99px; overflow:hidden; margin-top:0.4rem; }
+    .progress-fill { height:100%; background:var(--green); width:0%; transition:width 0.1s linear; }
+    #qr-canvas { background:#fff; padding:10px; border-radius:10px; margin-top:0.6rem; max-width:100%; height:auto; }
+    #scanner-wrap { margin-top:0.6rem; }
+    #native-video { width:100%; max-width:340px; border-radius:10px; background:#000; display:none; }
+    #reader { width:100%; max-width:340px; border-radius:10px; overflow:hidden; display:none; }
+    dialog { background:var(--card); color:var(--text); border:1px solid var(--border); border-radius:14px; max-width:92vw; max-height:88vh; }
+    dialog img, dialog video, dialog iframe { max-width:84vw; max-height:72vh; border-radius:8px; display:block; }
+    .hidden { display:none !important; }
+  </style>
+</head>
+<body>
+<div class="app">
+  <div class="card">
+    <div class="row" style="justify-content:space-between; margin-bottom:0.75rem">
+      <strong>⚡ QuickLAN Drop</strong>
+      <span class="meta" id="conn-status">Connected peers: 0</span>
+    </div>
+
+    <div class="tabs">
+      <button class="tab active" id="tab-code" onclick="switchMode('code')">4-Digit Code</button>
+      <button class="tab" id="tab-qr" onclick="switchMode('qr')">Offline QR Pairing</button>
+    </div>
+
+    <div id="panel-code">
+      <div class="row" style="justify-content:space-between">
+        <div>
+          <div class="meta">Your 4-Digit Code</div>
+          <div class="code-badge" id="my-code">....</div>
+        </div>
+        <div class="row">
+          <input id="join-code" maxlength="4" placeholder="ABCD" style="width:105px; text-transform:uppercase; font-weight:700; letter-spacing:2px; text-align:center;" />
+          <button onclick="connectByCode()">Connect</button>
+        </div>
+      </div>
+      <div class="meta" id="broker-msg" style="margin-top:0.5rem">Connecting to signaling...</div>
+    </div>
+
+    <div id="panel-qr" class="hidden">
+      <div class="row">
+        <button onclick="startOfflineHost()">1. Generate Host QR</button>
+        <button class="sec" onclick="startOfflineScanner()">2. Scan Peer QR</button>
+        <button class="sec hidden" id="stop-scan-btn" onclick="stopScanner()">Stop Camera</button>
+      </div>
+      <div class="meta" id="qr-hint" style="margin-top:0.5rem">Zero-internet QR handshake: Host shows QR → Guest scans & shows reply QR → Host scans reply QR.</div>
+      <canvas id="qr-canvas" class="hidden"></canvas>
+      <div id="scanner-wrap">
+        <video id="native-video" playsinline muted></video>
+        <div id="reader"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card dropzone" id="dropzone" onclick="document.getElementById('file-picker').click()">
+    <strong>Drag & drop files here or tap to browse</strong>
+    <div class="meta" style="margin-top:0.3rem">Streams directly over local Wi-Fi/hotspot without uploading to any server</div>
+    <input type="file" id="file-picker" multiple hidden />
+  </div>
+
+  <div class="card hidden" id="transfer-card">
+    <div class="row" style="justify-content:space-between">
+      <strong id="xfer-name">Transferring...</strong>
+      <span class="meta" id="xfer-stats">0 MB/s • 0%</span>
+    </div>
+    <div class="progress-bar"><div class="progress-fill" id="xfer-bar"></div></div>
+  </div>
+
+  <div class="card">
+    <strong style="display:block; margin-bottom:0.5rem">Available Files on Same Network</strong>
+    <div id="file-list" class="meta">No files shared yet.</div>
+  </div>
+</div>
+
+<dialog id="preview-modal">
+  <div class="row" style="justify-content:space-between; margin-bottom:0.65rem">
+    <strong id="preview-title">Preview</strong>
+    <button class="sec" onclick="document.getElementById('preview-modal').close()">Close</button>
+  </div>
+  <div id="preview-body"></div>
+</dialog>
+
+<script>
+  // Register Service Worker if hosted over HTTPS/localhost (caches page for offline use)
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  }
+
+  // ---------- BUILT-IN ZERO-DEPENDENCY QR CODE GENERATOR (BYTE MODE, ECC-L) ----------
+  const OfflineQR = (() => {
+    const EXP = new Uint8Array(256), LOG = new Uint8Array(256);
+    let x = 1;
+    for (let i = 0; i < 255; i++) {
+      EXP[i] = x; LOG[x] = i;
+      x <<= 1; if (x & 0x100) x ^= 0x11d;
+    }
+    for (let i = 255; i < 512; i++) EXP[i] = EXP[i - 255];
+    const gfMul = (a, b) => (a && b) ? EXP[LOG[a] + LOG[b]] : 0;
+    function polyMul(p, q) {
+      const r = new Uint8Array(p.length + q.length - 1);
+      for (let i = 0; i < p.length; i++) for (let j = 0; j < q.length; j++) r[i + j] ^= gfMul(p[i], q[j]);
+      return r;
+    }
+    function rsEC(data, ecLen) {
+      let g = new Uint8Array([1]);
+      for (let i = 0; i < ecLen; i++) g = polyMul(g, new Uint8Array([1, EXP[i]]));
+      const msg = new Uint8Array(data.length + ecLen);
+      msg.set(data);
+      for (let i = 0; i < data.length; i++) {
+        const f = msg[i];
+        if (f) for (let j = 0; j < g.length; j++) msg[i + j] ^= gfMul(g[j], f);
+      }
+      return msg.slice(data.length);
+    }
+
+    // Version 1..15 ECC-L byte capacities
+    const CAP = [0,17,32,53,78,106,134,154,192,230,271,321,367,425,458,520];
+    const EC  = [0, 7,10,15,20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22];
+
+    function buildMatrix(text) {
+      const bytes = new TextEncoder().encode(text);
+      let ver = 1;
+      while (ver < CAP.length && CAP[ver] < bytes.length) ver++;
+      if (bytes.length > CAP[ver]) throw new Error('Payload too large for QR');
+
+      const size = ver * 4 + 17;
+      const grid = Array.from({ length: size }, () => Array(size).fill(null));
+      const fixed = Array.from({ length: size }, () => Array(size).fill(false));
+
+      const putFinder = (r0, c0) => {
+        for (let r = -1; r <= 7; r++) for (let c = -1; c <= 7; c++) {
+          const rr = r0 + r, cc = c0 + c;
+          if (rr < 0 || cc < 0 || rr >= size || cc >= size) continue;
+          const inBox = r >= 0 && r <= 6 && c >= 0 && c <= 6;
+          const border = r === 0 || r === 6 || c === 0 || c === 6;
+          const center = r >= 2 && r <= 4 && c >= 2 && c <= 4;
+          grid[rr][cc] = inBox && (border || center);
+          fixed[rr][cc] = true;
+        }
+      };
+      putFinder(0, 0); putFinder(0, size - 7); putFinder(size - 7, 0);
+
+      for (let i = 8; i < size - 8; i++) {
+        const bit = (i % 2 === 0);
+        grid[6][i] = bit; fixed[6][i] = true;
+        grid[i][6] = bit; fixed[i][6] = true;
+      }
+      grid[size - 8][8] = true; fixed[size - 8][8] = true;
+
+      // Reserve format strips
+      for (let i = 0; i < 9; i++) {
+        if (i < size) { fixed[8][i] = true; fixed[i][8] = true; }
+        if (size - 1 - i >= 0) { fixed[8][size - 1 - i] = true; fixed[size - 1 - i][8] = true; }
+      }
+
+      // Encode data bits (Byte mode = 0100)
+      const totalDataBytes = CAP[ver];
+      const bits = [];
+      const pushBits = (val, len) => { for (let i = len - 1; i >= 0; i--) bits.push((val >> i) & 1); };
+      pushBits(0b0100, 4);
+      pushBits(bytes.length, ver < 10 ? 8 : 16);
+      for (const b of bytes) pushBits(b, 8);
+      pushBits(0, Math.min(4, totalDataBytes * 8 - bits.length));
+      while (bits.length % 8 !== 0) bits.push(0);
+
+      const dataCodewords = [];
+      for (let i = 0; i < bits.length; i += 8) {
+        let v = 0;
+        for (let j = 0; j < 8; j++) v = (v << 1) | bits[i + j];
+        dataCodewords.push(v);
+      }
+      const pads = [0xEC, 0x11];
+      let pIdx = 0;
+      while (dataCodewords.length < totalDataBytes) dataCodewords.push(pads[pIdx++ % 2]);
+
+      const ecCodewords = rsEC(new Uint8Array(dataCodewords), EC[ver]);
+      const finalStream = [...dataCodewords, ...ecCodewords];
+
+      // Place data zigzag upwards/downwards
+      let bitCursor = 0;
+      const totalBits = finalStream.length * 8;
+      let dir = -1;
+      for (let col = size - 1; col > 0; col -= 2) {
+        if (col === 6) col--;
+        for (let row = dir === -1 ? size - 1 : 0; row >= 0 && row < size; row += dir) {
+          for (let cOff = 0; cOff < 2; cOff++) {
+            const c = col - cOff;
+            if (!fixed[row][c]) {
+              const bit = bitCursor < totalBits ? ((finalStream[bitCursor >> 3] >> (7 - (bitCursor & 7))) & 1) : 0;
+              grid[row][c] = (bit === 1) ^ ((row + c) % 2 === 0); // Mask 0
+              bitCursor++;
+            }
+          }
+        }
+        dir = -dir;
+      }
+
+      // Format info for ECC-L (01) + Mask 0 (000) -> BCH pattern 0x77C4
+      const fmt = 0x77C4;
+      const fBits = Array.from({ length: 15 }, (_, i) => ((fmt >> (14 - i)) & 1) === 1);
+      const coordsA = [[8,0],[8,1],[8,2],[8,3],[8,4],[8,5],[8,7],[8,8],[7,8],[5,8],[4,8],[3,8],[2,8],[1,8],[0,8]];
+      const coordsB = [[size-1,8],[size-2,8],[size-3,8],[size-4,8],[size-5,8],[size-6,8],[size-7,8],[8,size-8],[8,size-7],[8,size-6],[8,size-5],[8,size-4],[8,size-3],[8,size-2],[8,size-1]];
+      fBits.forEach((val, i) => {
+        const [r1, c1] = coordsA[i]; grid[r1][c1] = val;
+        const [r2, c2] = coordsB[i]; grid[r2][c2] = val;
+      });
+
+      return grid;
+    }
+
+    function draw(canvas, text, px = 260) {
+      const grid = buildMatrix(text);
+      const n = grid.length;
+      const scale = Math.max(3, Math.floor(px / n));
+      const pad = scale * 2;
+      canvas.width = n * scale + pad * 2;
+      canvas.height = n * scale + pad * 2;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#000000';
+      for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) {
+        if (grid[r][c]) ctx.fillRect(pad + c * scale, pad + r * scale, scale, scale);
+      }
+    }
+
+    return { draw };
+  })();
+
+  // Trim noisy SDP lines so QR codes stay compact and easy to scan offline
+  function compactSDP(desc) {
+    const lines = desc.sdp.split('\r\n').filter(l =>
+      !l.startsWith('a=extmap') &&
+      !l.startsWith('a=rtcp-fb') &&
+      !l.startsWith('a=fmtp') &&
+      l.trim() !== ''
+    );
+    return JSON.stringify({ t: desc.type === 'offer' ? 'o' : 'a', s: lines.join('\n') });
+  }
+  function expandSDP(raw) {
+    const obj = JSON.parse(raw);
+    return { type: obj.t === 'o' ? 'offer' : 'answer', sdp: obj.s.split('\n').join('\r\n') + '\r\n' };
+  }
+
+  // ---------- TRANSFER ENGINE ----------
+  const CHUNK_SIZE = 65536;
+  const HIGH_WATER_MARK = 1048576;
+  const channels = new Map();
+  const localFiles = new Map();
+  const remoteFiles = new Map();
+  const incomingBuffers = new Map();
+
+  function switchMode(mode) {
+    document.getElementById('tab-code').classList.toggle('active', mode === 'code');
+    document.getElementById('tab-qr').classList.toggle('active', mode === 'qr');
+    document.getElementById('panel-code').classList.toggle('hidden', mode !== 'code');
+    document.getElementById('panel-qr').classList.toggle('hidden', mode !== 'qr');
+    if (mode !== 'qr') stopScanner();
+  }
+
+  // Mode 1: 4-Digit Code
+  const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const myShortCode = Array.from({ length: 4 }, () => CODE_CHARS[Math.floor(Math.random() * CODE_CHARS.length)]).join('');
+  const peer = typeof Peer !== 'undefined' ? new Peer('qlan26-' + myShortCode) : null;
+
+  if (peer) {
+    peer.on('open', () => {
+      document.getElementById('my-code').textContent = myShortCode;
+      document.getElementById('broker-msg').textContent = 'Ready. Enter a peer’s 4-digit code or share yours.';
+    });
+    peer.on('error', () => {
+      document.getElementById('my-code').textContent = myShortCode;
+      document.getElementById('broker-msg').textContent = 'No internet for room codes — use Offline QR Pairing above.';
+    });
+    peer.on('connection', conn => conn.on('open', () => {
+      conn.dataChannel.binaryType = 'arraybuffer';
+      registerChannel(conn.peer, conn.dataChannel);
+    }));
+  } else {
+    document.getElementById('my-code').textContent = myShortCode;
+    document.getElementById('broker-msg').textContent = 'Offline mode — use Offline QR Pairing above.';
+  }
+
+  function connectByCode() {
+    if (!peer) return;
+    const code = document.getElementById('join-code').value.trim().toUpperCase();
+    if (code.length !== 4 || code === myShortCode) return;
+    const conn = peer.connect('qlan26-' + code, { reliable: true, serialization: 'raw' });
+    conn.on('open', () => {
+      conn.dataChannel.binaryType = 'arraybuffer';
+      registerChannel(conn.peer, conn.dataChannel);
+    });
+  }
+
+  // Mode 2: 100% Offline QR Handshake
+  let offlinePC = null;
+  let html5Scanner = null;
+  let nativeStream = null;
+  let nativeLoopId = null;
+
+  function createOfflinePC() {
+    const pc = new RTCPeerConnection({ iceServers: [] });
+    pc.onicecandidate = () => {
+      if (pc.iceGatheringState === 'complete' && pc.localDescription) {
+        const canvas = document.getElementById('qr-canvas');
+        canvas.classList.remove('hidden');
+        try {
+          OfflineQR.draw(canvas, compactSDP(pc.localDescription), 270);
+        } catch (err) {
+          document.getElementById('qr-hint').textContent = 'SDP too large for single QR — try 4-Digit Code mode.';
+        }
+      }
+    };
+    return pc;
+  }
+
+  async function startOfflineHost() {
+    offlinePC = createOfflinePC();
+    const dc = offlinePC.createDataChannel('quicklan', { ordered: true });
+    dc.binaryType = 'arraybuffer';
+    dc.onopen = () => {
+      stopScanner();
+      document.getElementById('qr-canvas').classList.add('hidden');
+      registerChannel('qr-peer-' + Date.now(), dc);
+    };
+    await offlinePC.setLocalDescription(await offlinePC.createOffer());
+    document.getElementById('qr-hint').textContent = 'Guest scans this QR → shows reply QR → Host taps "2. Scan Peer QR" to scan reply.';
+  }
+
+  async function startOfflineScanner() {
+    await stopScanner();
+    document.getElementById('stop-scan-btn').classList.remove('hidden');
+
+    // Prefer built-in BarcodeDetector (zero external library needed)
+    if ('BarcodeDetector' in window) {
+      const detector = new BarcodeDetector({ formats: ['qr_code'] });
+      const video = document.getElementById('native-video');
+      video.style.display = 'block';
+      nativeStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+      video.srcObject = nativeStream;
+      await video.play();
+
+      const scanTick = async () => {
+        if (!nativeStream) return;
+        try {
+          const codes = await detector.detect(video);
+          if (codes.length && codes[0].rawValue) {
+            await handleScannedQR(codes[0].rawValue);
+            return;
+          }
+        } catch (_) {}
+        nativeLoopId = requestAnimationFrame(scanTick);
+      };
+      nativeLoopId = requestAnimationFrame(scanTick);
+      return;
+    }
+
+    // Fallback to Html5Qrcode if cached
+    if (typeof Html5Qrcode !== 'undefined') {
+      const readerEl = document.getElementById('reader');
+      readerEl.style.display = 'block';
+      html5Scanner = new Html5Qrcode('reader');
+      await html5Scanner.start(
+        { facingMode: 'environment' },
+        { fps: 12, qrbox: 230 },
+        async (text) => { await handleScannedQR(text); }
+      );
+    } else {
+      document.getElementById('qr-hint').textContent = 'Camera QR scanner requires BarcodeDetector or cached scanner script.';
+    }
+  }
+
+  async function handleScannedQR(rawText) {
+    await stopScanner();
+    const desc = expandSDP(rawText);
+    if (desc.type === 'offer') {
+      offlinePC = createOfflinePC();
+      offlinePC.ondatachannel = ev => {
+        const dc = ev.channel;
+        dc.binaryType = 'arraybuffer';
+        dc.onopen = () => {
+          document.getElementById('qr-canvas').classList.add('hidden');
+          registerChannel('qr-peer-' + Date.now(), dc);
+        };
+      };
+      await offlinePC.setRemoteDescription(desc);
+      await offlinePC.setLocalDescription(await offlinePC.createAnswer());
+      document.getElementById('qr-hint').textContent = 'Show this reply QR to the first device to connect over local Wi-Fi!';
+    } else if (desc.type === 'answer' && offlinePC) {
+      await offlinePC.setRemoteDescription(desc);
+    }
+  }
+
+  async function stopScanner() {
+    if (nativeLoopId) { cancelAnimationFrame(nativeLoopId); nativeLoopId = null; }
+    if (nativeStream) { nativeStream.getTracks().forEach(t => t.stop()); nativeStream = null; }
+    const video = document.getElementById('native-video');
+    video.style.display = 'none';
+    video.srcObject = null;
+    if (html5Scanner) { try { await html5Scanner.stop(); } catch (_) {} html5Scanner = null; }
+    document.getElementById('reader').style.display = 'none';
+    document.getElementById('stop-scan-btn').classList.add('hidden');
+  }
+
+  // ---------- CHUNKED P2P STREAMING ----------
+  function registerChannel(peerId, dc) {
+    dc.bufferedAmountLowThreshold = 262144;
+    channels.set(peerId, dc);
+    updatePeerUI();
+    sendJSON(dc, { type: 'catalog', files: getLocalCatalog() });
+
+    dc.onmessage = async (ev) => {
+      if (typeof ev.data === 'string') {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'catalog') {
+          msg.files.forEach(f => remoteFiles.set(f.id, { ...f, ownerId: peerId }));
+          renderFiles();
+        } else if (msg.type === 'req') {
+          streamFileToChannel(dc, msg.fileId, msg.mode);
+        } else if (msg.type === 'file-start') {
+          incomingBuffers.set(msg.xferId, {
+            chunks: [], received: 0, total: msg.size,
+            name: msg.name, mime: msg.mime, mode: msg.mode, startTime: performance.now()
+          });
+          showProgress(msg.name, 0, 0);
+        } else if (msg.type === 'file-end') {
+          const st = incomingBuffers.get(msg.xferId);
+          if (!st) return;
+          incomingBuffers.delete(msg.xferId);
+          hideProgress();
+          const url = URL.createObjectURL(new Blob(st.chunks, { type: st.mime }));
+          if (st.mode === 'download') {
+            const a = document.createElement('a'); a.href = url; a.download = st.name; a.click();
+          } else {
+            openPreview(st.name, st.mime, url);
+          }
+        }
+      } else {
+        const buf = ev.data;
+        const xferId = new TextDecoder().decode(new Uint8Array(buf, 0, 36));
+        const chunk = buf.slice(36);
+        const st = incomingBuffers.get(xferId);
+        if (!st) return;
+        st.chunks.push(chunk);
+        st.received += chunk.byteLength;
+        const mbps = (st.received / 1048576) / ((performance.now() - st.startTime) / 1000 || 0.001);
+        showProgress(st.name, Math.min(100, Math.round((st.received / st.total) * 100)), mbps);
+      }
+    };
+
+    dc.onclose = () => {
+      channels.delete(peerId);
+      for (const [k, v] of remoteFiles) if (v.ownerId === peerId) remoteFiles.delete(k);
+      updatePeerUI();
+      renderFiles();
+    };
+  }
+
+  function sendJSON(dc, obj) { if (dc.readyState === 'open') dc.send(JSON.stringify(obj)); }
+
+  async function streamFileToChannel(dc, fileId, mode) {
+    const file = localFiles.get(fileId);
+    if (!file || dc.readyState !== 'open') return;
+    const xferId = crypto.randomUUID();
+    const idBytes = new TextEncoder().encode(xferId);
+    const startTime = performance.now();
+    sendJSON(dc, { type: 'file-start', xferId, name: file.name, size: file.size, mime: file.type, mode });
+
+    let offset = 0;
+    while (offset < file.size) {
+      if (dc.bufferedAmount > HIGH_WATER_MARK) {
+        await new Promise(res => dc.addEventListener('bufferedamountlow', res, { once: true }));
+      }
+      const slice = await file.slice(offset, offset + CHUNK_SIZE).arrayBuffer();
+      const pkt = new Uint8Array(36 + slice.byteLength);
+      pkt.set(idBytes, 0);
+      pkt.set(new Uint8Array(slice), 36);
+      dc.send(pkt.buffer);
+      offset += slice.byteLength;
+      const mbps = (offset / 1048576) / ((performance.now() - startTime) / 1000 || 0.001);
+      showProgress(`Sending ${file.name}`, Math.round((offset / file.size) * 100), mbps);
+    }
+    sendJSON(dc, { type: 'file-end', xferId });
+    setTimeout(hideProgress, 600);
+  }
+
+  function getLocalCatalog() {
+    return Array.from(localFiles.entries()).map(([id, f]) => ({ id, name: f.name, size: f.size, type: f.type }));
+  }
+  function addFiles(files) {
+    for (const f of files) localFiles.set(crypto.randomUUID(), f);
+    const catalog = getLocalCatalog();
+    channels.forEach(dc => sendJSON(dc, { type: 'catalog', files: catalog }));
+    renderFiles();
+  }
+  function requestFile(fileId, mode) {
+    const meta = remoteFiles.get(fileId);
+    const dc = meta && channels.get(meta.ownerId);
+    if (dc) sendJSON(dc, { type: 'req', fileId, mode });
+  }
+  function renderFiles() {
+    const el = document.getElementById('file-list');
+    const rows = [];
+    localFiles.forEach((f) => {
+      const url = URL.createObjectURL(f);
+      rows.push(`<div class="file-row">
+        <div><strong>${f.name}</strong><div class="meta">Your device • ${(f.size/1048576).toFixed(2)} MB</div></div>
+        <button class="sec" onclick="openPreview('${f.name.replace(/'/g,"")}', '${f.type}', '${url}')">Preview</button>
+      </div>`);
+    });
+    remoteFiles.forEach(f => {
+      rows.push(`<div class="file-row">
+        <div><strong>${f.name}</strong><div class="meta">Peer • ${(f.size/1048576).toFixed(2)} MB</div></div>
+        <div class="row">
+          <button class="sec" onclick="requestFile('${f.id}', 'preview')">Preview</button>
+          <button onclick="requestFile('${f.id}', 'download')">Download</button>
+        </div>
+      </div>`);
+    });
+    el.innerHTML = rows.length ? rows.join('') : 'No files shared yet.';
+  }
+  function openPreview(name, mime, url) {
+    document.getElementById('preview-title').textContent = name;
+    const body = document.getElementById('preview-body');
+    if (mime.startsWith('image/')) body.innerHTML = `<img src="${url}" />`;
+    else if (mime.startsWith('video/')) body.innerHTML = `<video src="${url}" controls autoplay></video>`;
+    else if (mime.startsWith('audio/')) body.innerHTML = `<audio src="${url}" controls autoplay></audio>`;
+    else if (mime === 'application/pdf' || mime.startsWith('text/')) body.innerHTML = `<iframe src="${url}" width="720" height="520"></iframe>`;
+    else body.innerHTML = `<p class="meta">Preview unavailable for ${mime || 'this file'}. Tap Download to save.</p>`;
+    document.getElementById('preview-modal').showModal();
+  }
+  function showProgress(name, pct, mbps) {
+    document.getElementById('transfer-card').classList.remove('hidden');
+    document.getElementById('xfer-name').textContent = name;
+    document.getElementById('xfer-stats').textContent = `${mbps.toFixed(1)} MB/s • ${pct}%`;
+    document.getElementById('xfer-bar').style.width = `${pct}%`;
+  }
+  function hideProgress() { document.getElementById('transfer-card').classList.add('hidden'); }
+  function updatePeerUI() { document.getElementById('conn-status').textContent = `Connected peers: ${channels.size}`; }
+
+  const dz = document.getElementById('dropzone');
+  const fp = document.getElementById('file-picker');
+  fp.addEventListener('change', e => addFiles(e.target.files));
+  dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('drag'); });
+  dz.addEventListener('dragleave', () => dz.classList.remove('drag'));
+  dz.addEventListener('drop', e => { e.preventDefault(); dz.classList.remove('drag'); addFiles(e.dataTransfer.files); });
+</script>
+</body>
+</html>
