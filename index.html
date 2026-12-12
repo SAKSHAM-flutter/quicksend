@@ -16,7 +16,8 @@
     .tabs { display:flex; gap:0.5rem; margin-bottom:0.85rem; }
     .tab { flex:1; background:#0b1120; color:var(--muted); border:1px solid var(--border); padding:0.55rem; border-radius:8px; cursor:pointer; font-weight:600; }
     .tab.active { background:var(--accent); color:#0b1120; border-color:var(--accent); }
-    input, button { padding:0.6rem 0.9rem; border-radius:8px; border:1px solid var(--border); background:#0b1120; color:var(--text); font-size:0.95rem; }
+    input, button, textarea { padding:0.6rem 0.9rem; border-radius:8px; border:1px solid var(--border); background:#0b1120; color:var(--text); font-size:0.95rem; }
+    textarea { width:100%; min-height:76px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:0.78rem; margin-top:0.6rem; }
     button { background:var(--accent); color:#0b1120; font-weight:600; border:none; cursor:pointer; }
     button.sec { background:#1e293b; color:var(--text); border:1px solid var(--border); }
     .code-badge { font-size:1.35rem; letter-spacing:3px; font-weight:800; color:var(--accent); background:#0b1120; padding:0.35rem 0.75rem; border-radius:8px; border:1px solid var(--border); }
@@ -68,12 +69,21 @@
         <button onclick="startOfflineHost()">1. Generate Host QR</button>
         <button class="sec" onclick="startOfflineScanner()">2. Scan Peer QR</button>
         <button class="sec hidden" id="stop-scan-btn" onclick="stopScanner()">Stop Camera</button>
+        <button class="sec" onclick="toggleManualSDP()">Copy / Paste Code</button>
       </div>
       <div class="meta" id="qr-hint" style="margin-top:0.5rem">Zero-internet QR handshake: Host shows QR → Guest scans & shows reply QR → Host scans reply QR.</div>
       <canvas id="qr-canvas" class="hidden"></canvas>
       <div id="scanner-wrap">
         <video id="native-video" playsinline muted></video>
         <div id="reader"></div>
+      </div>
+      <div id="manual-sdp-box" class="hidden">
+        <textarea id="sdp-output" readonly placeholder="Generated pairing code appears here..."></textarea>
+        <textarea id="sdp-input" placeholder="Or paste peer's pairing code here..."></textarea>
+        <div class="row" style="margin-top:0.4rem">
+          <button class="sec" onclick="copySDP()">Copy Code</button>
+          <button onclick="applyPastedSDP()">Apply Pasted Code</button>
+        </div>
       </div>
     </div>
   </div>
@@ -107,12 +117,11 @@
 </dialog>
 
 <script>
-  // Register Service Worker if hosted over HTTPS/localhost (caches page for offline use)
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
 
-  // ---------- BUILT-IN ZERO-DEPENDENCY QR CODE GENERATOR (BYTE MODE, ECC-L) ----------
+  // ---------- BUILT-IN ZERO-DEPENDENCY QR CODE GENERATOR (VERSIONS 1..25, ECC-L) ----------
   const OfflineQR = (() => {
     const EXP = new Uint8Array(256), LOG = new Uint8Array(256);
     let x = 1;
@@ -139,9 +148,8 @@
       return msg.slice(data.length);
     }
 
-    // Version 1..15 ECC-L byte capacities
-    const CAP = [0,17,32,53,78,106,134,154,192,230,271,321,367,425,458,520];
-    const EC  = [0, 7,10,15,20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22];
+    const CAP = [0,17,32,53,78,106,134,154,192,230,271,321,367,425,458,520,586,644,718,792,858,929,1003,1091,1171];
+    const EC  = [0, 7,10,15,20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28, 28,  30,  30,  26];
 
     function buildMatrix(text) {
       const bytes = new TextEncoder().encode(text);
@@ -173,13 +181,11 @@
       }
       grid[size - 8][8] = true; fixed[size - 8][8] = true;
 
-      // Reserve format strips
       for (let i = 0; i < 9; i++) {
         if (i < size) { fixed[8][i] = true; fixed[i][8] = true; }
         if (size - 1 - i >= 0) { fixed[8][size - 1 - i] = true; fixed[size - 1 - i][8] = true; }
       }
 
-      // Encode data bits (Byte mode = 0100)
       const totalDataBytes = CAP[ver];
       const bits = [];
       const pushBits = (val, len) => { for (let i = len - 1; i >= 0; i--) bits.push((val >> i) & 1); };
@@ -202,7 +208,6 @@
       const ecCodewords = rsEC(new Uint8Array(dataCodewords), EC[ver]);
       const finalStream = [...dataCodewords, ...ecCodewords];
 
-      // Place data zigzag upwards/downwards
       let bitCursor = 0;
       const totalBits = finalStream.length * 8;
       let dir = -1;
@@ -213,7 +218,7 @@
             const c = col - cOff;
             if (!fixed[row][c]) {
               const bit = bitCursor < totalBits ? ((finalStream[bitCursor >> 3] >> (7 - (bitCursor & 7))) & 1) : 0;
-              grid[row][c] = (bit === 1) ^ ((row + c) % 2 === 0); // Mask 0
+              grid[row][c] = (bit === 1) ^ ((row + c) % 2 === 0);
               bitCursor++;
             }
           }
@@ -221,7 +226,6 @@
         dir = -dir;
       }
 
-      // Format info for ECC-L (01) + Mask 0 (000) -> BCH pattern 0x77C4
       const fmt = 0x77C4;
       const fBits = Array.from({ length: 15 }, (_, i) => ((fmt >> (14 - i)) & 1) === 1);
       const coordsA = [[8,0],[8,1],[8,2],[8,3],[8,4],[8,5],[8,7],[8,8],[7,8],[5,8],[4,8],[3,8],[2,8],[1,8],[0,8]];
@@ -234,10 +238,10 @@
       return grid;
     }
 
-    function draw(canvas, text, px = 260) {
+    function draw(canvas, text, px = 280) {
       const grid = buildMatrix(text);
       const n = grid.length;
-      const scale = Math.max(3, Math.floor(px / n));
+      const scale = Math.max(2, Math.floor(px / n));
       const pad = scale * 2;
       canvas.width = n * scale + pad * 2;
       canvas.height = n * scale + pad * 2;
@@ -253,19 +257,47 @@
     return { draw };
   })();
 
-  // Trim noisy SDP lines so QR codes stay compact and easy to scan offline
   function compactSDP(desc) {
-    const lines = desc.sdp.split('\r\n').filter(l =>
-      !l.startsWith('a=extmap') &&
-      !l.startsWith('a=rtcp-fb') &&
-      !l.startsWith('a=fmtp') &&
-      l.trim() !== ''
-    );
-    return JSON.stringify({ t: desc.type === 'offer' ? 'o' : 'a', s: lines.join('\n') });
+    const seen = new Set();
+    const kept = desc.sdp
+      .split('\r\n')
+      .map(l => l.trim())
+      .filter(l => {
+        if (!l) return false;
+        if (
+          l.startsWith('v=') ||
+          l.startsWith('o=') ||
+          l.startsWith('s=') ||
+          l.startsWith('t=') ||
+          l.startsWith('m=application') ||
+          l.startsWith('a=ice-ufrag:') ||
+          l.startsWith('a=ice-pwd:') ||
+          l.startsWith('a=fingerprint:') ||
+          l.startsWith('a=setup:') ||
+          l.startsWith('a=sctp-port:')
+        ) return true;
+
+        if (l.startsWith('a=candidate:')) {
+          if (l.includes('.local')) return false;
+          const parts = l.split(' ');
+          const key = `${parts[4] || ''}:${parts[5] || ''}`;
+          if (seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        }
+        return false;
+      });
+
+    return JSON.stringify({
+      t: desc.type === 'offer' ? 'o' : 'a',
+      s: kept.join('\n')
+    });
   }
+
   function expandSDP(raw) {
     const obj = JSON.parse(raw);
-    return { type: obj.t === 'o' ? 'offer' : 'answer', sdp: obj.s.split('\n').join('\r\n') + '\r\n' };
+    const body = obj.s.split('\n').join('\r\n') + '\r\n';
+    return { type: obj.t === 'o' ? 'offer' : 'answer', sdp: body };
   }
 
   // ---------- TRANSFER ENGINE ----------
@@ -282,6 +314,24 @@
     document.getElementById('panel-code').classList.toggle('hidden', mode !== 'code');
     document.getElementById('panel-qr').classList.toggle('hidden', mode !== 'qr');
     if (mode !== 'qr') stopScanner();
+  }
+
+  function toggleManualSDP() {
+    document.getElementById('manual-sdp-box').classList.toggle('hidden');
+  }
+
+  function copySDP() {
+    const el = document.getElementById('sdp-output');
+    if (!el.value) return;
+    navigator.clipboard?.writeText(el.value).catch(() => {});
+    el.select();
+    document.execCommand('copy');
+  }
+
+  async function applyPastedSDP() {
+    const raw = document.getElementById('sdp-input').value.trim();
+    if (!raw) return;
+    await handleScannedQR(raw);
   }
 
   // Mode 1: 4-Digit Code
@@ -328,12 +378,16 @@
     const pc = new RTCPeerConnection({ iceServers: [] });
     pc.onicecandidate = () => {
       if (pc.iceGatheringState === 'complete' && pc.localDescription) {
+        const compact = compactSDP(pc.localDescription);
+        document.getElementById('sdp-output').value = compact;
         const canvas = document.getElementById('qr-canvas');
         canvas.classList.remove('hidden');
         try {
-          OfflineQR.draw(canvas, compactSDP(pc.localDescription), 270);
+          OfflineQR.draw(canvas, compact, 280);
         } catch (err) {
-          document.getElementById('qr-hint').textContent = 'SDP too large for single QR — try 4-Digit Code mode.';
+          canvas.classList.add('hidden');
+          document.getElementById('manual-sdp-box').classList.remove('hidden');
+          document.getElementById('qr-hint').textContent = 'SDP exceeded QR limit — use "Copy / Paste Code" below or 4-Digit Code mode.';
         }
       }
     };
@@ -357,7 +411,6 @@
     await stopScanner();
     document.getElementById('stop-scan-btn').classList.remove('hidden');
 
-    // Prefer built-in BarcodeDetector (zero external library needed)
     if ('BarcodeDetector' in window) {
       const detector = new BarcodeDetector({ formats: ['qr_code'] });
       const video = document.getElementById('native-video');
@@ -381,7 +434,6 @@
       return;
     }
 
-    // Fallback to Html5Qrcode if cached
     if (typeof Html5Qrcode !== 'undefined') {
       const readerEl = document.getElementById('reader');
       readerEl.style.display = 'block';
@@ -392,7 +444,7 @@
         async (text) => { await handleScannedQR(text); }
       );
     } else {
-      document.getElementById('qr-hint').textContent = 'Camera QR scanner requires BarcodeDetector or cached scanner script.';
+      document.getElementById('qr-hint').textContent = 'Camera scanner unavailable — use "Copy / Paste Code" below.';
     }
   }
 
